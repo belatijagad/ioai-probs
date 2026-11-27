@@ -109,7 +109,7 @@ def main():
     data_dir = problem_dir / "data"
     data_dir.mkdir(exist_ok=True)
     comments = sample_comments(source_path)
-    targets = [(comment["post_id"], comment["subreddit_id"]) for comment in comments]
+    targets = [(comment["post_id"], comment["group_id"]) for comment in comments]
 
     with TemporaryDirectory(dir=data_dir) as temporary_dir:
         output_dir = Path(temporary_dir)
@@ -123,16 +123,20 @@ def main():
             ("post_id", "body"),
             ((comment["post_id"], comment["body"]) for comment in comments),
         )
-        write_csv(output_dir / "test.csv", ("post_id", "subreddit_id"), targets)
+        write_csv(
+            output_dir / "test.csv",
+            ("post_id",),
+            ((post_id,) for post_id, _ in targets),
+        )
         rng = Random(SEED)
         write_csv(
             output_dir / "sample_submission.csv",
-            ("post_id", "cluster_id"),
+            ("post_id", "group_id"),
             ((post_id, rng.randrange(SAMPLE_CLUSTER_COUNT)) for post_id, _ in targets),
         )
         write_csv(
             output_dir / "solution.csv",
-            ("post_id", "subreddit_id", "Usage"),
+            ("post_id", "group_id", "Usage"),
             ((post_id, subreddit_id, "Public") for post_id, subreddit_id in targets),
         )
         for path in output_dir.iterdir():
