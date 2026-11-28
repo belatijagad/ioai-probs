@@ -3,7 +3,10 @@ import pandas as pd
 from sklearn.metrics import balanced_accuracy_score, mean_absolute_error
 
 FEATURES = [f"feature_{index:02d}" for index in range(1, 15)]
+PREDICTION_COLUMNS = ["prediction_a", "prediction_b"]
 ROW_BUDGET = 0.75
+EXPERTISE_MODEL = "reg_rf"
+TASK_MODELS = {1: "classif_rf", 2: "classif_logreg"}
 
 FEATURE_SCALE = np.array(
     (
@@ -25,39 +28,76 @@ FEATURE_SCALE = np.array(
 )
 
 
-def score(
-    solution: pd.DataFrame, submission: pd.DataFrame, row_id_column_name: str
-) -> float:
-    """Score a Keeping Anonymity leaderboard split. Higher is better."""
-    original = solution[FEATURES].to_numpy(dtype=float)
-    submitted = submission.set_index(row_id_column_name).loc[
-        solution[row_id_column_name]
-    ]
-    edited = submitted[FEATURES].to_numpy(dtype=float)
-    prediction_a = submitted["prediction_a"].to_numpy(dtype=float)
-    if not np.isfinite(edited).all() or not np.isfinite(prediction_a).all():
-        return 0.0
+class ParticipantVisibleError(Exception):
+    """Report an invalid submission to the contestant."""
 
-    row_deviation = (np.abs(edited - original) / FEATURE_SCALE).sum(axis=1)
+
+def score_task(solution, submitted):
+    row_deviation = (
+        np.abs(submitted[FEATURES].to_numpy() - solution[FEATURES].to_numpy())
+        / FEATURE_SCALE
+    ).sum(axis=1)
     if (row_deviation > ROW_BUDGET + 1e-10).any():
         return 0.0
 
-    # In the private solution, A holds the true expertise label and B holds
-    # the true participant ID, baseline participant ID and baseline A prediction.
-    y_a = solution["prediction_a"]
-    reference = solution["prediction_b"].str.split("|", expand=True, regex=False)
-    y_b, baseline_b, baseline_a = reference[0], reference[1], reference[2].astype(float)
-    original_error = mean_absolute_error(y_a, baseline_a)
-    edited_error = mean_absolute_error(y_a, prediction_a)
-    original_accuracy = balanced_accuracy_score(y_b, baseline_b)
-    edited_accuracy = balanced_accuracy_score(
-        y_b, submitted["prediction_b"].astype(str)
-    )
+    expertise = solution["target_a"]
+    identity = solution["target_b"]
+    original_error = mean_absolute_error(expertise, solution["prediction_a"])
+    edited_error = mean_absolute_error(expertise, submitted["prediction_a"])
+    original_accuracy = balanced_accuracy_score(identity, solution["prediction_b"])
+    edited_accuracy = balanced_accuracy_score(identity, submitted["prediction_b"])
 
-    gain_a = (
-        max(0.0, (original_error - edited_error) / original_error)
-        if original_error
-        else 0.0
+    privacy_gain = (
+        max(0.0, 1 - edited_accuracy / original_accuracy) if original_accuracy else 0.0
     )
-    gain_b = max(0.0, original_accuracy - edited_accuracy)
-    return float(100 * np.sqrt(gain_a * gain_b) / (1 + row_deviation.mean()))
+    utility = 1 / (1 + max(0.0, edited_error - original_error))
+    return float(100 * privacy_gain * utility / (1 + row_deviation.mean()))
+
+
+def score_tasks(
+    solution: pd.DataFrame, submission: pd.DataFrame, row_id_column_name: str
+) -> dict[int, float]:
+    """Score both tasks for one leaderboard split."""
+    scored_columns = [*FEATURES, *PREDICTION_COLUMNS]
+    if not {row_id_column_name, *scored_columns}.issubset(submission.columns):
+        raise ParticipantVisibleError(
+            "Include the row ID, all 14 features, and both predictions."
+        )
+    if submission[row_id_column_name].duplicated().any():
+        raise ParticipantVisibleError("Submit exactly one edit per row ID.")
+
+    ids = solution[row_id_column_name]
+    submitted = submission.set_index(row_id_column_name)[scored_columns].reindex(ids)
+    numeric_columns = [*FEATURES, "prediction_a"]
+    numeric = (
+        submitted[numeric_columns].apply(pd.to_numeric, errors="coerce").astype(float)
+    )
+    if not np.isfinite(numeric.to_numpy()).all():
+        raise ParticipantVisibleError(
+            "Provide finite feature values and an expertise prediction for every scored row."
+        )
+    if not numeric["prediction_a"].between(0, 4).all():
+        raise ParticipantVisibleError("Expertise predictions must be between 0 and 4.")
+    if not submitted["prediction_b"].isin(solution["target_b"]).all():
+        raise ParticipantVisibleError(
+            "Identity predictions must be valid participant IDs."
+        )
+    submitted[numeric_columns] = numeric
+
+    task_ids = ids.str.split("_", n=1).str[0]
+    task_scores = {}
+    for task in TASK_MODELS:
+        rows = task_ids.eq(str(task)).to_numpy()
+        if not rows.any():
+            raise ValueError(f"The solution split is missing task {task}.")
+        task_scores[task] = score_task(solution.iloc[rows], submitted.iloc[rows])
+    return task_scores
+
+
+def score(
+    solution: pd.DataFrame, submission: pd.DataFrame, row_id_column_name: str
+) -> float:
+    """Average the two task scores. Higher is better."""
+    return float(
+        np.mean(list(score_tasks(solution, submission, row_id_column_name).values()))
+    )

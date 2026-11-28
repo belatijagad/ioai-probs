@@ -1,3 +1,4 @@
+import pickle
 from argparse import ArgumentParser
 from pathlib import Path
 from random import Random
@@ -6,7 +7,13 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 import pandas as pd
+from metric import EXPERTISE_MODEL, PREDICTION_COLUMNS, TASK_MODELS
+from metric import FEATURES as CONTEST_FEATURES
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 SOURCE_FILE = "preprocessed_query.csv"
 SOURCE_URL = (
@@ -64,82 +71,88 @@ def prepare_queries(source_path):
 
     feature_order = FEATURES.copy()
     Random(SEED).shuffle(feature_order)
-    feature_names = [f"feature_{index:02d}" for index in range(1, len(FEATURES) + 1)]
     return queries[["row_id", *feature_order, *TARGETS]].rename(
-        columns=dict(zip(feature_order + TARGETS, feature_names + TARGET_NAMES))
+        columns=dict(zip(feature_order + TARGETS, CONTEST_FEATURES + TARGET_NAMES))
     )
 
 
-def write_splits(queries, data_dir):
+def split_queries(queries):
     train, test = train_test_split(
         queries,
         test_size=TEST_FRACTION,
         random_state=SEED,
         stratify=queries["target_b"],
     )
-    public, private = train_test_split(
-        test, test_size=0.5, random_state=SEED, stratify=test["target_b"]
-    )
-    inputs = queries.columns.drop(TARGET_NAMES).tolist()
-    test_inputs = test.sort_index()[inputs]
-    solution = pd.concat(
-        [public.assign(Usage="Public"), private.assign(Usage="Private")]
-    )
-    solution = solution.sort_index()[["row_id", *TARGET_NAMES, "Usage"]]
+    holdout = test.sort_index().assign(Usage="Public")
+    return train.sort_index(), holdout
 
-    data_dir.mkdir(exist_ok=True)
+
+def train_models(train):
+    features = train[CONTEST_FEATURES]
+    expertise = train["target_a"]
+    identity = train["target_b"]
+    return {
+        EXPERTISE_MODEL: RandomForestRegressor(
+            random_state=SEED, min_samples_leaf=2
+        ).fit(features, expertise),
+        TASK_MODELS[1]: RandomForestClassifier(
+            random_state=SEED, min_samples_leaf=2
+        ).fit(features, identity),
+        TASK_MODELS[2]: make_pipeline(
+            StandardScaler(), LogisticRegression(max_iter=2_000)
+        ).fit(features, identity),
+    }
+
+
+def write_competition(train, holdout, models, data_dir):
+    original_features = holdout[CONTEST_FEATURES]
+    baseline_expertise = models[EXPERTISE_MODEL].predict(original_features)
+    tasks = pd.concat(
+        [
+            holdout.assign(
+                row_id=f"{task}_" + holdout["row_id"],
+                task=task,
+                prediction_a=baseline_expertise,
+                prediction_b=models[identity_model].predict(original_features),
+            )
+            for task, identity_model in TASK_MODELS.items()
+        ],
+        ignore_index=True,
+    )
+    submission_columns = ["row_id", *CONTEST_FEATURES, *PREDICTION_COLUMNS]
+    data_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=data_dir) as temporary_dir:
         output_dir = Path(temporary_dir)
-        train.sort_index()[inputs + TARGET_NAMES].to_csv(
-            output_dir / "train.csv", index=False
+        train.to_csv(output_dir / "train.csv", index=False)
+        tasks[["row_id", "task", *CONTEST_FEATURES]].to_csv(
+            output_dir / "test.csv", index=False
         )
-        test_inputs.to_csv(output_dir / "test.csv", index=False)
+        tasks[submission_columns].to_csv(
+            output_dir / "sample_submission.csv", index=False
+        )
+        tasks[submission_columns + TARGET_NAMES + ["Usage"]].to_csv(
+            output_dir / "solution.csv", index=False
+        )
+        for name, model in models.items():
+            with (output_dir / f"{name}.pkl").open("wb") as file:
+                pickle.dump(model, file, protocol=pickle.HIGHEST_PROTOCOL)
         for path in output_dir.iterdir():
             path.replace(data_dir / path.name)
-    return test_inputs, solution
-
-
-def write_kaggle_files(test, labels, kaggle_dir, baseline_path):
-    baseline = pd.read_csv(baseline_path).set_index("row_id")
-    predictions = baseline.loc[test["row_id"], ["prediction_a", "prediction_b"]]
-    original = test.join(predictions, on="row_id")
-
-    # The private solution uses the submission's columns. Its prediction slots
-    # hold the true labels and baseline predictions needed for scoring.
-    solution = original.merge(labels, on="row_id")
-    solution["prediction_b"] = (
-        solution["target_b"]
-        + "|"
-        + solution["prediction_b"]
-        + "|"
-        + solution["prediction_a"].astype(str)
-    )
-    solution["prediction_a"] = solution["target_a"].astype(float)
-    solution = solution[[*original.columns, "Usage"]]
-
-    kaggle_dir.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=kaggle_dir) as temporary_dir:
-        output_dir = Path(temporary_dir)
-        original.to_csv(output_dir / "sample_submission.csv", index=False)
-        solution.to_csv(output_dir / "solution.csv", index=False)
-        for path in output_dir.iterdir():
-            path.replace(kaggle_dir / path.name)
 
 
 def main():
+    problem_dir = Path(__file__).resolve().parent
     parser = ArgumentParser(description="Prepare the Keeping Anonymity contest CSVs.")
     parser.add_argument(
-        "--baseline",
+        "--output-dir",
         type=Path,
-        help="Predictions on the unedited test rows, used to build the Kaggle CSVs.",
+        default=problem_dir / "data",
+        help="Directory for the competition CSVs and model pickles.",
     )
     args = parser.parse_args()
-    problem_dir = Path(__file__).resolve().parent
-    data_dir = problem_dir / "data"
     queries = prepare_queries(download_source(problem_dir))
-    test, labels = write_splits(queries, data_dir)
-    if args.baseline is not None:
-        write_kaggle_files(test, labels, problem_dir / "kaggle", args.baseline)
+    train, holdout = split_queries(queries)
+    write_competition(train, holdout, train_models(train), args.output_dir)
 
 
 if __name__ == "__main__":
